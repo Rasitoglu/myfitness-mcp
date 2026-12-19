@@ -936,176 +936,41 @@ def add_food_to_diary(
     client, mfp_id: str, meal: str, target_date: date, quantity: float = 1.0,
 ) -> None:
     """
-    Add a food item to the diary for a specific date and meal.
-
-    Uses the modern MFP add flow (the legacy /food/diary/{user}/add endpoint
-    this used to target was retired by MyFitnessPal and now 404s -- every
-    write silently no-op'd):
-      1. Visit /food/add_to_diary?meal=X to get the page CSRF
-      2. POST /food/search to find the food and capture its `data-original-id`
-         + `data-weight-ids` + the page's csrf-token meta
-      3. POST /food/add with food_entry[food_id]=original_id (NOT mfp_id),
-         food_entry[meal_id]=index, food_entry[weight_id]=first weight id
-
-    The food's default weight_id (first one MFP exposes for the food) is
-    always used. The quantity is in units of that default serving.
-
-    Raises RuntimeError if no search result exactly matches the requested
-    mfp_id -- we do NOT silently substitute another food, because adding the
-    wrong item to a diary is materially worse than failing the call.
-
-    Args:
-        client: Authenticated myfitnesspal.Client instance
-        mfp_id: MyFitnessPal external food ID (from search results)
-        meal: Meal name (Breakfast, Lunch, Dinner, Snacks)
-        target_date: Date to add the food entry
-        quantity: Number of default servings (default 1.0)
+    Add a food item to the diary via MyFitnessPal's v2 JSON API
+    (POST /v2/diary). The quantity is in units of the food's first
+    (default) serving size.
     """
-    import re
-
-    meal_map = {"breakfast": "0", "lunch": "1", "dinner": "2",
-                "snacks": "3", "snack": "3"}
-    meal_index = meal_map.get(meal.lower(), "0")
-    date_str = target_date.strftime("%Y-%m-%d")
-
-    try:
-        # Step 1: Visit the diary page so Rails session cookies are present.
-        client._get_document_for_url(
-            f"{client.BASE_URL_SECURE}food/diary"
-        )
-
-        # Step 2: Get the add_to_diary page (needed for CSRF + warm form session)
-        add_page_url = (
-            f"{client.BASE_URL_SECURE}food/add_to_diary?meal={meal_index}"
-        )
-        add_page_doc = client._get_document_for_url(add_page_url)
-        page_auth = add_page_doc.xpath(
-            "(//input[@name='authenticity_token']/@value)[1]"
-        )
-        if not page_auth:
-            raise RuntimeError("Could not find authenticity token on add_to_diary page")
-        page_auth = page_auth[0]
-
-        # Step 3: Get the food's name so we can search for it.
-        # MFP's search box doesn't accept mfp_ids directly -- only names.
-        try:
-            food_item = client.get_food_item_details(mfp_id)
-            brand = getattr(food_item, "brand", "") or ""
-            name = getattr(food_item, "name", "") or ""
-            search_query = f"{brand} {name}".strip() or str(mfp_id)
-        except Exception as details_err:
-            # If we can't resolve the food's name, the id may simply be
-            # invalid. Continue with the id as the query so the search step
-            # gives a clean "no results" error, which is more actionable
-            # than the lxml/HTTP failure here.
-            logger.warning(
-                f"Could not fetch details for food {mfp_id}: {details_err}"
-            )
-            search_query = str(mfp_id)
-
-        # Trim to a reasonable length for the search box
-        if len(search_query) > 60:
-            search_query = search_query[:60]
-
-        search_url = f"{client.BASE_URL_SECURE}food/search"
-        search_resp = client.session.post(search_url, data={
-            "authenticity_token": page_auth,
-            "meal_name": meal,
-            "search": search_query,
-            "date": date_str,
-            "page": "1",
-        })
-        search_html = search_resp.text
-
-        # Find the link whose data-external-id matches mfp_id exactly.
-        # We deliberately do NOT fall back to "first result" if the exact
-        # match isn't there -- silently adding the wrong food to a diary
-        # is a far worse failure mode than raising. The caller can use
-        # mfp_search_food to pick a more specific id and retry.
-        link_match = re.search(
-            r'<a[^>]+class="search"[^>]+data-external-id="' + re.escape(str(mfp_id)) + r'"[^>]+data-original-id="(\d+)"[^>]+data-weight-ids="([^"]+)"',
-            search_html,
-        )
-        if not link_match:
-            # See if ANY results came back, to give the caller a hint about
-            # whether the issue is "wrong id" vs "search returned nothing".
-            has_any_results = bool(re.search(
-                r'<a[^>]+class="search"[^>]+data-external-id=',
-                search_html,
-            ))
-            if has_any_results:
-                raise RuntimeError(
-                    f"Food {mfp_id} (search query '{search_query}') was not "
-                    "in the first page of search results. The mfp_id may be "
-                    "stale or the food may be hard to surface from its name. "
-                    "Try mfp_search_food with a more specific query, pick a "
-                    "result whose mfp_id appears in the returned list, then "
-                    "retry mfp_add_food_to_diary with that id."
-                )
-            raise RuntimeError(
-                f"No search results returned for food {mfp_id} "
-                f"(query '{search_query}'). Try mfp_search_food directly "
-                "to find a valid id, then retry."
-            )
-        original_id = link_match.group(1)
-        weight_ids = link_match.group(2).split(",")
-
-        # CSRF tokens from the search results page
-        page_csrf_match = re.search(
-            r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']',
-            search_html,
-        )
-        page_csrf = page_csrf_match.group(1) if page_csrf_match else None
-
-        results_auth_matches = re.findall(
-            r'authenticity_token["\'][^>]*value=["\']([^"\']+)["\']',
-            search_html,
-        )
-        results_auth = results_auth_matches[0] if results_auth_matches else page_auth
-
-        # Step 4: POST /food/add with the modern field names
-        add_url = f"{client.BASE_URL_SECURE}food/add"
-        payload = {
-            "authenticity_token": results_auth,
-            "food_entry[food_id]": original_id,
-            "food_entry[date]": date_str,
-            "food_entry[quantity]": str(quantity),
-            "food_entry[weight_id]": weight_ids[0],
-            "food_entry[meal_id]": meal_index,
-        }
-        headers = {
-            "Referer": search_url,
-            "Origin": "https://www.myfitnesspal.com",
-        }
-        if page_csrf:
-            headers["X-CSRF-Token"] = page_csrf
-
-        response = client.session.post(
-            add_url, data=payload, headers=headers, allow_redirects=False
-        )
-
-        # Success = 302 redirect to /food/diary/* . Failure = 200 with form,
-        # or 302 to /account/login, or 4xx.
-        loc = response.headers.get("Location", "")
-        if response.status_code in (302, 303) and "/food/diary" in loc:
-            logger.info(
-                f"Successfully added food {mfp_id} -> original_id={original_id} "
-                f"to {meal} for {target_date}"
-            )
-            return
-        if response.status_code in (302, 303) and "/account/login" in loc:
-            raise RuntimeError(
-                "Add failed: session not authenticated for write. "
-                "Refresh the session cookie."
-            )
-        raise RuntimeError(
-            f"Add failed: HTTP {response.status_code} -> {loc or '(no redirect)'}"
-        )
-
-    except RuntimeError:
-        raise
-    except Exception as e:
-        raise RuntimeError(f"Failed to add food to diary: {e}")
+    meal_map = {"breakfast": ("Breakfast", 0), "lunch": ("Lunch", 1),
+                "dinner": ("Dinner", 2), "snacks": ("Snacks", 3),
+                "snack": ("Snacks", 3)}
+    meal_name, meal_pos = meal_map.get(meal.lower(), (meal, 0))
+    food = get_food_v2(client, mfp_id)
+    sizes = food.get("serving_sizes") or []
+    if not sizes:
+        raise RuntimeError(f"Food {mfp_id} has no serving sizes")
+    ss = sizes[0]
+    body = {"items": [{
+        "type": "food_entry",
+        "date": target_date.strftime("%Y-%m-%d"),
+        "meal_name": meal_name,
+        "meal_position": meal_pos,
+        "food": {"id": str(food["id"]), "version": str(food["version"])},
+        "servings": quantity,
+        "serving_size": {
+            "value": ss.get("value"),
+            "unit": ss.get("unit"),
+            "nutrition_multiplier": ss.get("nutrition_multiplier"),
+        },
+    }]}
+    resp = client.session.post(
+        f"{MFP_API_BASE}/v2/diary",
+        json=body,
+        headers=_mfp_api_headers(client, json_body=True),
+        timeout=30,
+    )
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(f"Add failed: HTTP {resp.status_code}: {resp.text[:300]}")
+    logger.info(f"Added food {mfp_id} to {meal_name} for {target_date}")
 
 
 def set_water_intake(client, target_date: date, milliliters: float) -> None:
@@ -1731,23 +1596,37 @@ async def mfp_search_food(params: SearchFoodInput) -> str:
     """
     try:
         client = get_mfp_client()
-        results = client.get_food_search_results(params.query)
+        resp = client.session.get(
+            f"{MFP_API_BASE}/v2/search/nutrition",
+            params={"q": params.query, "max_items": params.limit},
+            headers=_mfp_api_headers(client),
+            timeout=30,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Search failed: HTTP {resp.status_code}")
+        entries = resp.json().get("items") or []
 
-        # Limit results
-        results = results[: params.limit]
-
-        data = {"query": params.query, "count": len(results), "results": []}
-
-        for item in results:
+        data = {"query": params.query, "count": 0, "results": []}
+        for entry in entries:
+            item = entry.get("item") or {}
+            if not item.get("id"):
+                continue
+            sizes = item.get("serving_sizes") or []
+            ss = sizes[0] if sizes else {}
+            energy = ((item.get("nutritional_contents") or {}).get("energy") or {}).get("value")
+            mult = ss.get("nutrition_multiplier") or 1
             data["results"].append(
                 {
-                    "name": item.name,
-                    "brand": item.brand,
-                    "serving": item.serving,
-                    "calories": item.calories,
-                    "mfp_id": item.mfp_id,
+                    "name": item.get("description"),
+                    "brand": item.get("brand_name"),
+                    "serving": f"{ss.get('value')} {ss.get('unit')}" if ss else None,
+                    "calories": round(energy * mult, 1) if energy is not None else None,
+                    "mfp_id": str(item.get("id")),
                 }
             )
+            if len(data["results"]) >= params.limit:
+                break
+        data["count"] = len(data["results"])
 
         return format_response(
             data, params.response_format, f"Food Search Results for '{params.query}'"
